@@ -1,418 +1,652 @@
 import json
-import os
 import time
 import requests
 from datetime import datetime
 
 BASE = "https://api.dexscreener.com"
+
 WATCHLIST_FILE = "watchlist.json"
-HISTORY_FILE = "liquidity_history.json"
+LIQUIDITY_FILE = "liquidity_history.json"
+SIGNAL_FILE = "signal_history.json"
 
 SCAN_INTERVAL = 30
-MAX_DISCOVERY = 30
+MAX_DISCOVERY = 60
 TIMEOUT = 15
-
-# Quality filters
-EARLY_LIQUIDITY = 10000
-EARLY_VOLUME = 5000
-EARLY_TXNS = 30
-
-EST_LIQUIDITY = 25000
-EST_VOLUME = 15000
-EST_TXNS = 100
-
-MIN_5M_TXNS = 8
-MIN_BUY_RATIO = 52
-MAX_5M_PUMP = 35
-MAX_1H_PUMP = 150
-MAX_5M_DROP = -15
-MAX_1H_DROP = -10
+HISTORY_LIMIT = 12
 
 session = requests.Session()
 session.headers.update({
-    "User-Agent": "Mozilla/5.0 SolanaScanner/3.0"
+    "User-Agent": "Mozilla/5.0 SolanaScanner/3.1"
 })
 
 
 def load_json(filename, default):
-    try:
-        with open(filename, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except (OSError, ValueError):
-        return default
+    try:
+        with open(filename, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
 
 
 def save_json(filename, data):
-    with open(filename, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2)
-
-
-def load_watchlist():
-    data = load_json(WATCHLIST_FILE, [])
-    if not isinstance(data, list):
-        data = []
-
-    data = list(dict.fromkeys(
-        x.strip() for x in data
-        if isinstance(x, str) and x.strip()
-    ))
-
-    save_json(WATCHLIST_FILE, data)
-    return data
-
-
-def api(url):
-    try:
-        response = session.get(url, timeout=TIMEOUT)
-        response.raise_for_status()
-        return response.json()
-    except Exception as error:
-        print("API ERROR:", error)
-        return None
-
-
-def discover_tokens():
-    data = api(BASE + "/token-profiles/latest/v1")
-    found = {}
-
-    if not isinstance(data, list):
-        return found
-
-    for item in data:
-        if not isinstance(item, dict):
-            continue
-        if item.get("chainId") != "solana":
-            continue
-
-        address = item.get("tokenAddress")
-        if address:
-            found[address] = True
-
-        if len(found) >= MAX_DISCOVERY:
-            break
-
-    return found
-
-
-def fetch_pairs(addresses):
-    result = {}
-
-    for start in range(0, len(addresses), 30):
-        batch = addresses[start:start + 30]
-        if not batch:
-            continue
-
-        url = BASE + "/tokens/v1/solana/" + ",".join(batch)
-        data = api(url)
-
-        if isinstance(data, list):
-            for pair in data:
-                if isinstance(pair, dict) and pair.get("pairAddress"):
-                    result[pair["pairAddress"]] = pair
-
-        time.sleep(0.3)
-
-    return list(result.values())
+    with open(filename, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
 
 
 def num(value):
-    try:
-        return float(value or 0)
-    except (TypeError, ValueError):
-        return 0.0
+    try:
+        return float(value or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def api(url):
+    try:
+        response = session.get(url, timeout=TIMEOUT)
+        response.raise_for_status()
+        return response.json()
+    except requests.RequestException as error:
+        print("API ERROR:", error)
+    except ValueError:
+        print("API returned invalid JSON.")
+    return None
+
+
+def load_watchlist():
+    data = load_json(WATCHLIST_FILE, [])
+
+    if not isinstance(data, list):
+        data = []
+
+    data = list(dict.fromkeys(
+        x.strip() for x in data
+        if isinstance(x, str) and x.strip()
+    ))
+
+    save_json(WATCHLIST_FILE, data)
+    return data
+
+
+# DISCOVERY: multiple DexScreener feeds
+
+def discover_tokens():
+    endpoints = [
+        "/token-profiles/latest/v1",
+        "/token-boosts/latest/v1",
+        "/token-boosts/top/v1"
+    ]
+
+    found = {}
+
+    for endpoint in endpoints:
+        data = api(BASE + endpoint)
+
+        if not isinstance(data, list):
+            continue
+
+        for item in data:
+            if not isinstance(item, dict):
+                continue
+
+            if item.get("chainId") != "solana":
+                continue
+
+            address = item.get("tokenAddress")
+
+            if address:
+                found[address] = True
+
+        time.sleep(0.2)
+
+    return list(found.keys())[:MAX_DISCOVERY]
+
+
+def fetch_pairs(addresses):
+    result = {}
+
+    for start in range(0, len(addresses), 30):
+        batch = addresses[start:start + 30]
+
+        if not batch:
+            continue
+
+        url = BASE + "/tokens/v1/solana/" + ",".join(batch)
+        data = api(url)
+
+        if isinstance(data, list):
+            for pair in data:
+                if isinstance(pair, dict) and pair.get("pairAddress"):
+                    result[pair["pairAddress"]] = pair
+
+        time.sleep(0.3)
+
+    return list(result.values())
 
 
 def best_pair(pairs, address):
-    matches = []
+    matches = []
 
-    for pair in pairs:
-        base = pair.get("baseToken") or {}
-        quote = pair.get("quoteToken") or {}
+    for pair in pairs:
+        base = pair.get("baseToken") or {}
+        quote = pair.get("quoteToken") or {}
 
-        addresses = [
-            str(base.get("address", "")).lower(),
-            str(quote.get("address", "")).lower()
-        ]
+        addresses = [
+            str(base.get("address", "")).lower(),
+            str(quote.get("address", "")).lower()
+        ]
 
-        if address.lower() in addresses:
-            matches.append(pair)
+        if address.lower() in addresses:
+            matches.append(pair)
 
-    if not matches:
-        return None
+    if not matches:
+        return None
 
-    return max(
-        matches,
-        key=lambda p: num((p.get("liquidity") or {}).get("usd"))
-    )
+    return max(
+        matches,
+        key=lambda p: num((p.get("liquidity") or {}).get("usd"))
+    )
+
+
+# Make the target token the base token.
+# This prevents reversed buy/sell readings.
+
+def orient_pair(pair, address):
+    import copy
+
+    result = copy.deepcopy(pair)
+
+    base = result.get("baseToken") or {}
+    quote = result.get("quoteToken") or {}
+
+    if str(quote.get("address", "")).lower() == address.lower():
+        result["baseToken"], result["quoteToken"] = quote, base
+
+        changes = result.get("priceChange") or {}
+
+        for period, value in list(changes.items()):
+            value = num(value)
+            if value > -100:
+                changes[period] = (
+                    (1 / (1 + value / 100) - 1) * 100
+                )
+
+        txns = result.get("txns") or {}
+
+        for period, data in txns.items():
+            if isinstance(data, dict):
+                data["buys"], data["sells"] = (
+                    data.get("sells", 0),
+                    data.get("buys", 0)
+                )
+
+    return result
 
 
 def age_minutes(pair):
-    created = pair.get("pairCreatedAt")
-    if not created:
-        return None
-    return max(0, (time.time() * 1000 - num(created)) / 60000)
+    created = pair.get("pairCreatedAt")
+
+    if not created:
+        return None
+
+    return max(0, (time.time() * 1000 - num(created)) / 60000)
 
 
 def category(pair):
-    age = age_minutes(pair)
+    age = age_minutes(pair)
 
-    if age is None:
-        return "UNVERIFIED"
-    if age < 10:
-        return "TOO NEW"
-    if age <= 2880:
-        return "EARLY"
-    return "ESTABLISHED"
+    if age is None:
+        return "UNVERIFIED"
+    if age < 10:
+        return "TOO NEW"
+    if age <= 2880:
+        return "EARLY"
+
+    return "ESTABLISHED"
 
 
 def transactions(pair, period):
-    data = (pair.get("txns") or {}).get(period) or {}
-    buys = num(data.get("buys"))
-    sells = num(data.get("sells"))
-    return buys, sells
+    data = (pair.get("txns") or {}).get(period) or {}
+
+    buys = num(data.get("buys"))
+    sells = num(data.get("sells"))
+
+    return buys, sells
 
 
 def liquidity_drop(pair, history):
-    address = pair.get("pairAddress")
-    liquidity = num((pair.get("liquidity") or {}).get("usd"))
+    address = pair.get("pairAddress")
+    liquidity = num((pair.get("liquidity") or {}).get("usd"))
 
-    if not address or liquidity <= 0:
-        return 0
+    if not address or liquidity <= 0:
+        return 0
 
-    previous = num(history.get(address))
-    drop = 0
+    previous = num(history.get(address))
 
-    if previous > 0:
-        drop = max(0, (previous - liquidity) / previous * 100)
+    drop = 0
 
-    history[address] = liquidity
-    return drop
+    if previous > 0 and liquidity < previous:
+        drop = (previous - liquidity) / previous * 100
+
+    history[address] = liquidity
+
+    return drop
 
 
-def analyze(pair, kind, drop):
-    reasons = []
+# Historical signal memory
 
-    liquidity = num((pair.get("liquidity") or {}).get("usd"))
-    volume = num((pair.get("volume") or {}).get("h1"))
+def update_signal_history(pair, history):
+    address = pair.get("pairAddress")
 
-    changes = pair.get("priceChange") or {}
-    change5 = num(changes.get("m5"))
-    change1 = num(changes.get("h1"))
+    if not address:
+        return []
 
-    buys5, sells5 = transactions(pair, "m5")
-    buys1, sells1 = transactions(pair, "h1")
+    volume = pair.get("volume") or {}
+    buys, sells = transactions(pair, "m5")
+    changes = pair.get("priceChange") or {}
 
-    tx5 = buys5 + sells5
-    tx1 = buys1 + sells1
-    ratio = buys5 / tx5 * 100 if tx5 else 0
+    snapshot = {
+        "time": time.time(),
+        "liquidity": num((pair.get("liquidity") or {}).get("usd")),
+        "volume5": num(volume.get("m5")),
+        "buys5": buys,
+        "sells5": sells,
+        "change5": num(changes.get("m5"))
+    }
 
-    if kind == "EARLY":
-        min_liq, min_vol, min_tx = (
-            EARLY_LIQUIDITY, EARLY_VOLUME, EARLY_TXNS
-        )
-    else:
-        min_liq, min_vol, min_tx = (
-            EST_LIQUIDITY, EST_VOLUME, EST_TXNS
-        )
+    records = history.get(address, [])
 
-    checks = [
-        (liquidity < min_liq, "Low liquidity"),
-        (volume < min_vol, "Low 1h volume"),
-        (tx1 < min_tx, "Low 1h transactions"),
-        (tx5 < MIN_5M_TXNS, "Low 5m transactions"),
-        (ratio < MIN_BUY_RATIO, "Weak buying pressure"),
-        (change5 <= 0, "No positive 5m momentum"),
-        (change1 <= 0, "No positive 1h momentum"),
-        (change5 <= MAX_5M_DROP, "5m price dump"),
-        (change1 <= MAX_1H_DROP, "1h price dump"),
-        (change5 > MAX_5M_PUMP, "Extreme 5m pump"),
-        (change1 > MAX_1H_PUMP, "Extreme 1h pump"),
-        (drop >= 30, "CRITICAL liquidity drop")
-    ]
+    if not isinstance(records, list):
+        records = []
 
-    for failed, message in checks:
-        if failed:
-            reasons.append(message)
+    records.append(snapshot)
+    records = records[-HISTORY_LIMIT:]
 
-    score = 100 - min(100, len(reasons) * 9)
+    history[address] = records
 
-    metrics = {
-        "liquidity": liquidity,
-        "volume": volume,
-        "tx5": tx5,
-        "tx1": tx1,
-        "ratio": ratio,
-        "change5": change5,
-        "change1": change1,
-        "drop": drop,
-        "score": score
-    }
+    return records
 
-    return not reasons, reasons, metrics
+
+def points(value, levels, maximum):
+    result = 0
+
+    for threshold, score in levels:
+        if value >= threshold:
+            result = score
+
+    return min(maximum, result)
+
+
+# INTELLIGENT QUALITY SCORING
+
+def analyze(pair, drop, records):
+    liquidity = num((pair.get("liquidity") or {}).get("usd"))
+    volume = pair.get("volume") or {}
+
+    vol1 = num(volume.get("h1"))
+    vol5 = num(volume.get("m5"))
+
+    changes = pair.get("priceChange") or {}
+    change5 = num(changes.get("m5"))
+    change1 = num(changes.get("h1"))
+
+    buys5, sells5 = transactions(pair, "m5")
+    buys1, sells1 = transactions(pair, "h1")
+
+    tx5 = buys5 + sells5
+    tx1 = buys1 + sells1
+
+    ratio = buys5 / tx5 * 100 if tx5 else 0
+
+    # 1. Liquidity: 20 points
+    liquidity_score = points(liquidity, [
+        (5000, 3), (10000, 7), (25000, 12),
+        (50000, 16), (100000, 20)
+    ], 20)
+
+    # 2. Trading volume: 15 points
+    volume_score = points(vol1, [
+        (2000, 3), (5000, 6), (15000, 10),
+        (50000, 13), (100000, 15)
+    ], 15)
+
+    # 3. Transaction activity: 15 points
+    transaction_score = points(tx1, [
+        (10, 3), (30, 6), (100, 10),
+        (250, 13), (500, 15)
+    ], 15)
+
+    # 4. Buying pressure: 15 points
+    buy_score = points(ratio, [
+        (40, 3), (50, 6), (55, 9),
+        (60, 12), (70, 15)
+    ], 15) if tx5 else 0
+
+    # 5. Five-minute momentum: 10 points
+    momentum5_score = points(change5, [
+        (0, 3), (1, 5), (3, 7), (5, 10)
+    ], 10)
+
+    # 6. One-hour momentum: 10 points
+    momentum1_score = points(change1, [
+        (0, 3), (2, 5), (5, 7), (10, 10)
+    ], 10)
+
+    # 7. Liquidity stability: 10 points
+    if drop < 5:
+        stability_score = 10
+    elif drop < 10:
+        stability_score = 7
+    elif drop < 20:
+        stability_score = 3
+    else:
+        stability_score = 0
+
+    # 8. Historical consistency: 5 points
+    consistency_score = 0
+
+    if len(records) >= 3:
+        recent = records[-3:]
+
+        positive = sum(
+            1 for item in recent
+            if num(item.get("change5")) > 0
+        )
+
+        consistency_score = min(5, positive * 2)
+
+    score = (
+        liquidity_score + volume_score +
+        transaction_score + buy_score +
+        momentum5_score + momentum1_score +
+        stability_score + consistency_score
+    )
+
+    risks = []
+
+    if liquidity < 5000:
+        risks.append("Very low liquidity")
+
+    if tx5 < 8:
+        risks.append("Low 5m activity")
+
+    if tx5 and ratio < 40:
+        risks.append("Selling pressure")
+
+    if change5 <= -15:
+        risks.append("5m price dump")
+
+    if change1 <= -10:
+        risks.append("1h price dump")
+
+    if change5 > 35:
+        risks.append("Extreme 5m pump")
+
+    if change1 > 150:
+        risks.append("Extreme 1h pump")
+
+    if drop >= 30:
+        risks.append("CRITICAL liquidity drop")
+    elif drop >= 15:
+        risks.append("Liquidity falling")
+
+    missing = []
+
+    if tx5 == 0:
+        missing.append("No 5m transaction data")
+
+    if vol1 == 0:
+        missing.append("No 1h volume data")
+
+    critical = any(
+        item in risks for item in [
+            "CRITICAL liquidity drop",
+            "5m price dump",
+            "1h price dump"
+        ]
+    )
+
+    if critical:
+        grade = "C - HIGH RISK"
+    elif score >= 75:
+        grade = "A - STRONG"
+    elif score >= 55:
+        grade = "B - WATCH"
+    else:
+        grade = "C - WEAK"
+
+    passed = (
+        score >= 75
+        and not critical
+        and liquidity >= 10000
+        and tx5 >= 8
+    )
+
+    metrics = {
+        "score": score,
+        "grade": grade,
+        "passed": passed,
+        "liquidity": liquidity,
+        "vol1": vol1,
+        "vol5": vol5,
+        "tx5": tx5,
+        "tx1": tx1,
+        "ratio": ratio,
+        "change5": change5,
+        "change1": change1,
+        "drop": drop,
+        "risks": risks,
+        "missing": missing,
+        "consistency": consistency_score
+    }
+
+    return metrics
 
 
 def display(name, pair, m, kind):
-    token = pair.get("baseToken") or {}
+    token = pair.get("baseToken") or {}
 
-    print("\n----------------------------------------")
-    print("TOKEN:", name)
-    print("SYMBOL:", token.get("symbol", "?"))
-    print("ADDRESS:", token.get("address", "?"))
-    print("PAIR:", pair.get("pairAddress", "?"))
-    print("CATEGORY:", kind)
-    print("QUALITY SCORE:", str(m["score"]) + "/100")
-    print("LIQUIDITY: ${:,.0f}".format(m["liquidity"]))
-    print("1H VOLUME: ${:,.0f}".format(m["volume"]))
-    print("5M TRANSACTIONS:", int(m["tx5"]))
-    print("1H TRANSACTIONS:", int(m["tx1"]))
-    print("BUY RATIO:", round(m["ratio"], 1), "%")
-    print("5M CHANGE:", round(m["change5"], 2), "%")
-    print("1H CHANGE:", round(m["change1"], 2), "%")
-    print("LIQUIDITY DROP:", round(m["drop"], 2), "%")
+    print("\n----------------------------------------")
+    print("TOKEN:", name)
+    print("SYMBOL:", token.get("symbol", "?"))
+    print("ADDRESS:", token.get("address", "?"))
+    print("PAIR:", pair.get("pairAddress", "?"))
+    print("CATEGORY:", kind)
+    print("GRADE:", m["grade"])
+    print("QUALITY SCORE:", str(m["score"]) + "/100")
+
+    print("LIQUIDITY: ${:,.0f}".format(m["liquidity"]))
+    print("1H VOLUME: ${:,.0f}".format(m["vol1"]))
+    print("5M VOLUME: ${:,.0f}".format(m["vol5"]))
+
+    print("5M TRANSACTIONS:", int(m["tx5"]))
+    print("1H TRANSACTIONS:", int(m["tx1"]))
+    print("BUY RATIO:", round(m["ratio"], 1), "%")
+
+    print("5M CHANGE:", round(m["change5"], 2), "%")
+    print("1H CHANGE:", round(m["change1"], 2), "%")
+    print("LIQUIDITY DROP:", round(m["drop"], 2), "%")
+    print("HISTORICAL CONSISTENCY:", m["consistency"], "/5")
+
+    print("STATUS:", "STRICT PASS" if m["passed"] else "WATCH ONLY")
+
+    if m["risks"]:
+        print("RISKS:", ", ".join(m["risks"]))
+
+    if m["missing"]:
+        print("MISSING DATA:", ", ".join(m["missing"]))
 
 
 def run_scan():
-    print("\n" + "=" * 55)
-    print("       SOLANA AI SCANNER V3.0")
-    print("       ", datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
-    print("=" * 55)
+    print("\n" + "=" * 60)
+    print("          SOLANA AI SCANNER V3.1")
+    print("          ", datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+    print("=" * 60)
 
-    watchlist = load_watchlist()
-    history = load_json(HISTORY_FILE, {})
-    if not isinstance(history, dict):
-        history = {}
+    watchlist = load_watchlist()
 
-    discovered = discover_tokens()
+    liquidity_history = load_json(LIQUIDITY_FILE, {})
+    signal_history = load_json(SIGNAL_FILE, {})
 
-    print("Discovered:", len(discovered))
-    print("Personal watchlist:", len(watchlist))
+    if not isinstance(liquidity_history, dict):
+        liquidity_history = {}
 
-    addresses = list(dict.fromkeys(
-        list(discovered.keys()) + watchlist
-    ))
+    if not isinstance(signal_history, dict):
+        signal_history = {}
 
-    if not addresses:
-        print("No tokens discovered and watchlist is empty.")
-        return
+    discovered = discover_tokens()
 
-    pairs = fetch_pairs(addresses)
-    print("Pairs received:", len(pairs))
+    print("Discovered:", len(discovered))
+    print("Personal watchlist:", len(watchlist))
 
-    lookup = {
-        address: best_pair(pairs, address)
-        for address in addresses
-    }
+    addresses = list(dict.fromkeys(discovered + watchlist))
 
-    print("\n========== PERSONAL WATCHLIST ==========")
+    if not addresses:
+        print("No tokens discovered.")
+        return
 
-    if not watchlist:
-        print("Your watchlist is empty. Add token addresses to watchlist.json.")
+    pairs = fetch_pairs(addresses)
 
-    for address in watchlist:
-        pair = lookup.get(address)
+    print("Pairs received:", len(pairs))
 
-        if not pair:
-            print(address, "- No pair data")
-            continue
+    lookup = {}
 
-        kind = category(pair)
-        drop = liquidity_drop(pair, history)
-        passed, reasons, metrics = analyze(pair, kind, drop)
+    for address in addresses:
+        pair = best_pair(pairs, address)
 
-        token = pair.get("baseToken") or {}
-        name = token.get("symbol") or address[:8]
+        if pair:
+            lookup[address] = orient_pair(pair, address)
 
-        display(name, pair, metrics, kind)
-        print("STATUS:", "FILTERS PASSED" if passed else "NOT PASSED")
+    candidates = []
 
-        if reasons:
-            print("REASONS:", ", ".join(reasons))
+    for address, pair in lookup.items():
+        kind = category(pair)
 
-        if drop >= 15:
-            print("WARNING: LIQUIDITY FALLING!")
+        if kind not in ("EARLY", "ESTABLISHED"):
+            continue
 
-    early = []
-    established = []
-    rejected = []
+        drop = liquidity_drop(pair, liquidity_history)
+        records = update_signal_history(pair, signal_history)
 
-    for address in discovered:
-        pair = lookup.get(address)
-        if not pair:
-            continue
+        metrics = analyze(pair, drop, records)
 
-        kind = category(pair)
-        if kind not in ("EARLY", "ESTABLISHED"):
-            continue
+        token = pair.get("baseToken") or {}
+        name = token.get("symbol") or address[:8]
 
-        drop = liquidity_drop(pair, history)
-        passed, reasons, metrics = analyze(pair, kind, drop)
+        source = "WATCHLIST" if address in watchlist else "DISCOVERY"
 
-        token = pair.get("baseToken") or {}
-        name = token.get("symbol") or address[:8]
+        candidates.append({
+            "name": name,
+            "pair": pair,
+            "metrics": metrics,
+            "kind": kind,
+            "source": source
+        })
 
-        if passed:
-            item = (name, pair, metrics, kind)
-            if kind == "EARLY":
-                early.append(item)
-            else:
-                established.append(item)
-        elif len(rejected) < 10:
-            rejected.append((name, reasons))
+    candidates.sort(
+        key=lambda item: item["metrics"]["score"],
+        reverse=True
+    )
 
-    print("\n========== EARLY OPPORTUNITIES ==========")
-    for name, pair, metrics, kind in early:
-        display(name, pair, metrics, kind)
-    if not early:
-        print("No early candidates passed all filters.")
+    print("\n========== TOP 10 CANDIDATES ==========")
 
-    print("\n========== ESTABLISHED CANDIDATES ==========")
-    for name, pair, metrics, kind in established:
-        display(name, pair, metrics, kind)
-    if not established:
-        print("No established candidates passed all filters.")
+    if not candidates:
+        print("No candidates with verified pair age.")
+    
+    for item in candidates[:10]:
+        print("\n", item["source"])
+        display(
+            item["name"],
+            item["pair"],
+            item["metrics"],
+            item["kind"]
+        )
 
-    print("\n========== FILTER DIAGNOSTICS ==========")
-    for name, reasons in rejected:
-        print(name, "|", ", ".join(reasons))
-    if not rejected:
-        print("No rejected candidates to display.")
+    strong = [
+        x for x in candidates
+        if x["metrics"]["passed"]
+    ]
 
-    print("\n========== SUMMARY ==========")
-    print("Discovered:", len(discovered))
-    print("Pairs:", len(pairs))
-    print("Early passed:", len(early))
-    print("Established passed:", len(established))
+    watch = [
+        x for x in candidates
+        if x["metrics"]["grade"] == "B - WATCH"
+    ]
 
-    save_json(HISTORY_FILE, history)
-    print("Next scan in", SCAN_INTERVAL, "seconds.")
+    risky = [
+        x for x in candidates
+        if x["metrics"]["grade"] in (
+            "C - HIGH RISK", "C - WEAK"
+        )
+    ]
+
+    print("\n========== CLASSIFICATION ==========")
+    print("Strong candidates:", len(strong))
+    print("Watch candidates:", len(watch))
+    print("Weak / high-risk:", len(risky))
+
+    print("\n========== PERSONAL WATCHLIST ==========")
+
+    watch_addresses = set(watchlist)
+    personal = [
+        x for x in candidates
+        if x["source"] == "WATCHLIST"
+    ]
+
+    if not personal:
+        print("No watchlist tokens with current pair data.")
+
+    for item in personal:
+        display(
+            item["name"],
+            item["pair"],
+            item["metrics"],
+            item["kind"]
+        )
+
+    print("\n========== SUMMARY ==========")
+    print("Discovered:", len(discovered))
+    print("Pairs received:", len(pairs))
+    print("Analyzed:", len(candidates))
+    print("Strong:", len(strong))
+    print("Watch:", len(watch))
+    print("Weak / high-risk:", len(risky))
+
+    save_json(LIQUIDITY_FILE, liquidity_history)
+    save_json(SIGNAL_FILE, signal_history)
+
+    print("\nHistorical signal memory saved.")
+    print("Next scan in", SCAN_INTERVAL, "seconds.")
 
 
 def main():
-    print("Solana AI Scanner V3.0 started.")
-    print("DexScreener discovery enabled.")
-    print("Fresh personal watchlist enabled.")
-    print("Scan interval:", SCAN_INTERVAL, "seconds.")
-    print("Press Ctrl+C to stop.")
+    print("SOLANA AI SCANNER V3.1 STARTED")
+    print("Multi-feed discovery enabled.")
+    print("Smart quality scoring enabled.")
+    print("Historical momentum tracking enabled.")
+    print("Personal watchlist enabled.")
+    print("Scan interval:", SCAN_INTERVAL, "seconds.")
+    print("Press Ctrl+C to stop.")
 
-    while True:
-        started = time.time()
+    while True:
+        started = time.time()
 
-        try:
-            run_scan()
-        except KeyboardInterrupt:
-            print("\nScanner stopped.")
-            break
-        except Exception as error:
-            print("Scanner error:", error)
+        try:
+            run_scan()
 
-        wait = max(1, SCAN_INTERVAL - (time.time() - started))
+        except KeyboardInterrupt:
+            print("\nScanner stopped.")
+            break
 
-        try:
-            time.sleep(wait)
-        except KeyboardInterrupt:
-            print("\nScanner stopped.")
-            break
+        except Exception as error:
+            print("SCANNER ERROR:", error)
+
+        wait = max(1, SCAN_INTERVAL - (time.time() - started))
+
+        try:
+            time.sleep(wait)
+        except KeyboardInterrupt:
+            print("\nScanner stopped.")
+            break
 
 
 if __name__ == "__main__":
-    main()
+    main()
