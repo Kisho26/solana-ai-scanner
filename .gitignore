@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+liquidity_history.json
+liquidity_history_backup.json
+watchlist.json
+watchlist_backup.json
+signal_history.json
